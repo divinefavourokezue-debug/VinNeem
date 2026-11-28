@@ -1,0 +1,7 @@
+{
+  "name": "VinNeem - Property Management & Commerce",
+  "description": "Hierarchical property management and commerce platform featuring admin listing caps, agent tenant provisioning, real-time rent ledgers, and marketplace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
+

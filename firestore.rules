@@ -1,0 +1,49 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    match /agents/{docId} {
+      allow read, write: if isSignedIn();
+    }
+    match /properties/{docId} {
+      allow read, write: if isSignedIn();
+    }
+    match /tenants/{docId} {
+      allow read, write: if isSignedIn();
+    }
+    match /payments/{docId} {
+      allow read, write: if isSignedIn();
+    }
+    match /promos/{promoId} {
+      allow read, write: if isSignedIn();
+      match /videoChunks/{chunkId} {
+        allow read, write: if isSignedIn();
+      }
+    }
+    match /tickets/{docId} {
+      allow read, write: if isSignedIn();
+    }
+    match /inquiries/{docId} {
+      allow read, write: if isSignedIn();
+    }
+    match /users/{docId} {
+      allow read, write: if isSignedIn();
+    }
+    match /landlords/{docId} {
+      allow read, write: if isSignedIn();
+    }
+    match /audit_logs/{docId} {
+      allow read, write: if isSignedIn();
+    }
+    match /sub_admins/{docId} {
+      allow read, write: if isSignedIn();
+    }
+    match /metadata/{docId} {
+      allow read, write: if isSignedIn();
+    }
+  }
+}

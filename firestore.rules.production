@@ -1,0 +1,75 @@
+rules_version = '2';
+
+// Tightened Production Firestore Rules
+// IMPORTANT: Before publishing these rules in Firebase Console:
+// Go to Firebase Console -> Authentication -> Sign-in method -> Enable "Email/Password"
+// (Keep "Anonymous" enabled as well so initial login directory lookup works on new devices.)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isNonAnonUser() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    // Public showcase collections (readable after sign-in/visitor init, writable only by authenticated accounts)
+    match /promos/{promoId} {
+      allow read: if isSignedIn();
+      allow write: if isNonAnonUser();
+      match /videoChunks/{chunkId} {
+        allow read: if isSignedIn();
+        allow write: if isNonAnonUser();
+      }
+    }
+
+    match /properties/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isNonAnonUser();
+    }
+
+    // Auth lookup + business collections (reads permitted for sign-in lookup; all writes require Email/Password auth)
+    match /agents/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isNonAnonUser();
+    }
+    match /tenants/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isNonAnonUser();
+    }
+    match /users/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isNonAnonUser();
+    }
+    match /sub_admins/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isNonAnonUser();
+    }
+
+    // Financial, maintenance, landlord, and immutable audit collections
+    match /payments/{docId} {
+      allow read, write: if isNonAnonUser();
+    }
+    match /tickets/{docId} {
+      allow read, write: if isNonAnonUser();
+    }
+    match /landlords/{docId} {
+      allow read, write: if isNonAnonUser();
+    }
+    match /inquiries/{docId} {
+      allow create: if isSignedIn();
+      allow read, update, delete: if isNonAnonUser();
+    }
+    match /audit_logs/{docId} {
+      allow read, create: if isNonAnonUser();
+      allow update, delete: if false;
+    }
+    match /metadata/{docId} {
+      allow read: if isSignedIn();
+      allow write: if isNonAnonUser();
+    }
+  }
+}
