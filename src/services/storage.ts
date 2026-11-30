@@ -13,7 +13,7 @@ import {
   SubAdmin
 } from '../types';
 import { db, auth } from './firebase';
-import { signInAnonymously, signInWithEmailAndPassword, createUserWithEmailAndPassword } from 'firebase/auth';
+import { signInAnonymously, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut } from 'firebase/auth';
 import {
   collection,
   doc,
@@ -75,14 +75,14 @@ function cleanForFirestore<T>(data: T): T {
   return JSON.parse(JSON.stringify(data));
 }
 
-// Helper to race cloud Firestore operations with a timeout so UI promises resolve promptly without endless loading
-function withTimeout<T>(promise: Promise<T>, ms: number = 4000): Promise<T | null> {
-  return new Promise<T | null>((resolve) => {
+// Helper to race cloud Firestore operations with a timeout so UI promises resolve promptly while preserving real errors
+function withTimeout<T>(promise: Promise<T>, ms: number = 6000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
-        resolve(null);
+        reject(new Error(`Firestore operation timed out after ${ms}ms`));
       }
     }, ms);
 
@@ -98,7 +98,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number = 4000): Promise<T | nul
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          resolve(null);
+          reject(err);
         }
       });
   });
@@ -428,6 +428,61 @@ async function loadChunkedVideoForPromo(promoId: string): Promise<string | null>
 let fullSyncStarted = false;
 let activeUnsubscribers: Array<() => void> = [];
 let authDirectoryLoaded = false;
+const listenerErrors = new Map<string, string>();
+let lastWriteError: string | null = null;
+let lastAuthError: string | null = null;
+let authInitPromise: Promise<void> | null = null;
+
+function formatFirestoreError(err: any): { isQuota: boolean; isPerm: boolean; message: string } {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || err || '');
+  const isQuota =
+    code === 'resource-exhausted' ||
+    msg.toLowerCase().includes('quota') ||
+    msg.includes('resource-exhausted');
+  const isPerm =
+    code === 'permission-denied' ||
+    msg.includes('Missing or insufficient permissions');
+
+  if (isQuota) {
+    return {
+      isQuota: true,
+      isPerm: false,
+      message: 'Quota quotidien Firebase atteint : mode local actif (données sauvegardées en toute sécurité).'
+    };
+  }
+  if (isPerm && lastAuthError) {
+    return { isQuota: false, isPerm: true, message: lastAuthError };
+  }
+  return {
+    isQuota: false,
+    isPerm,
+    message: msg || code || 'Erreur réseau Cloud'
+  };
+}
+
+function recomputeSyncError(): void {
+  for (const errMsg of listenerErrors.values()) {
+    if (errMsg.toLowerCase().includes('quota')) {
+      lastSyncError = errMsg;
+      return;
+    }
+  }
+  if (lastAuthError) {
+    lastSyncError = lastAuthError;
+    return;
+  }
+  if (listenerErrors.size > 0) {
+    const first = listenerErrors.entries().next().value as [string, string] | undefined;
+    lastSyncError = first ? `[${first[0]}] ${first[1]}` : null;
+    return;
+  }
+  if (lastWriteError) {
+    lastSyncError = lastWriteError;
+    return;
+  }
+  lastSyncError = null;
+}
 
 function detachCloudListeners() {
   activeUnsubscribers.forEach((unsub) => {
@@ -436,30 +491,42 @@ function detachCloudListeners() {
     } catch {}
   });
   activeUnsubscribers = [];
+  listenerErrors.clear();
   fullSyncStarted = false;
 }
 
-let lastAuthError: string | null = null;
-
 async function ensureFirebaseAnonAuth(): Promise<void> {
-  if (auth.currentUser) {
-    lastAuthError = null;
-    return;
+  if (authInitPromise) {
+    return authInitPromise;
   }
-  try {
-    await signInAnonymously(auth);
-    lastAuthError = null;
-  } catch (authErr: any) {
-    const code = authErr?.code || authErr?.message || String(authErr);
-    console.warn('Anonymous auth sign-in warning:', code);
-    if (String(code).includes('configuration-not-found') || String(code).includes('CONFIGURATION_NOT_FOUND')) {
-      lastAuthError = 'Firebase Authentication is not initialized (CONFIGURATION_NOT_FOUND). Enable Authentication & Anonymous Sign-In in Firebase Console.';
-    } else if (String(code).includes('operation-not-allowed') || String(code).includes('admin-restricted-operation')) {
-      lastAuthError = 'Firebase Anonymous Sign-In is disabled. Enable Anonymous provider under Authentication > Sign-in method in Firebase Console.';
-    } else {
-      lastAuthError = `Firebase Auth error: ${code}`;
+  authInitPromise = (async () => {
+    try {
+      // CRITICAL: wait for persisted Email/Password or Anonymous auth state before inspecting currentUser
+      await auth.authStateReady();
+      if (auth.currentUser) {
+        lastAuthError = null;
+        recomputeSyncError();
+        return;
+      }
+      await signInAnonymously(auth);
+      lastAuthError = null;
+      recomputeSyncError();
+    } catch (authErr: any) {
+      const code = authErr?.code || authErr?.message || String(authErr);
+      console.warn('Anonymous auth sign-in warning:', code);
+      if (String(code).includes('configuration-not-found') || String(code).includes('CONFIGURATION_NOT_FOUND')) {
+        lastAuthError = 'Firebase Authentication is not initialized (CONFIGURATION_NOT_FOUND). Enable Authentication & Anonymous Sign-In in Firebase Console.';
+      } else if (String(code).includes('operation-not-allowed') || String(code).includes('admin-restricted-operation')) {
+        lastAuthError = 'Firebase Anonymous Sign-In is disabled. Enable Anonymous provider under Authentication > Sign-in method in Firebase Console.';
+      } else {
+        lastAuthError = `Firebase Auth error: ${code}`;
+      }
+      recomputeSyncError();
+    } finally {
+      authInitPromise = null;
     }
-  }
+  })();
+  return authInitPromise;
 }
 
 async function attachAllCloudListeners(): Promise<void> {
@@ -500,6 +567,7 @@ async function attachAllCloudListeners(): Promise<void> {
         collection(db, colName),
         (snapshot) => {
           snapshotReceived.add(colName);
+          listenerErrors.delete(colName);
           const docs = snapshot ? snapshot.docs.map((d) => ({ id: d.id, ...d.data() })) : [];
 
           if (colName === 'agents') {
@@ -578,23 +646,19 @@ async function attachAllCloudListeners(): Promise<void> {
             writeLocal(STORAGE_KEYS.SUB_ADMINS, cachedSubAdmins);
           }
           lastSyncTime = Date.now();
-          lastSyncError = null;
+          recomputeSyncError();
           isSyncing = false;
           notifyListeners();
         },
         (error) => {
-          const isQuota =
-            error?.code === 'resource-exhausted' ||
-            (error?.message && (error.message.includes('Quota') || error.message.includes('resource-exhausted')));
-
-          if (isQuota) {
+          const parsed = formatFirestoreError(error);
+          if (parsed.isQuota) {
             console.warn(`Firestore quota reached on collection [${colName}]. Operating in local mode.`);
-            lastSyncError = 'Quota quotidien Firebase atteint : mode local actif (données sauvegardées en toute sécurité).';
           } else {
-            const isPerm = error?.code === 'permission-denied' || error?.message?.includes('Missing or insufficient permissions');
             console.warn(`Firestore listener note for ${colName}:`, error?.code || error?.message);
-            lastSyncError = (isPerm && lastAuthError) ? lastAuthError : (error?.message || 'Sync note');
           }
+          listenerErrors.set(colName, parsed.message);
+          recomputeSyncError();
           isSyncing = false;
           notifyListeners();
         }
@@ -647,46 +711,89 @@ export const storageService = {
   },
   async upgradeFirebaseEmailSession(email: string, password: string): Promise<void> {
     const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail.includes('@') || !password || password.length < 6) return;
-    if (auth.currentUser && !auth.currentUser.isAnonymous && auth.currentUser.email?.toLowerCase() === cleanEmail) {
+    const cleanPassword = password.trim();
+    if (!cleanEmail.includes('@') || !cleanPassword || cleanPassword.length < 6) {
       return;
     }
+
+    await auth.authStateReady();
+    const prevUid = auth.currentUser?.uid || null;
+    const prevWasAnon = auth.currentUser?.isAnonymous ?? true;
+
+    if (auth.currentUser && !auth.currentUser.isAnonymous && auth.currentUser.email?.toLowerCase() === cleanEmail) {
+      lastAuthError = null;
+      lastWriteError = null;
+      recomputeSyncError();
+      notifyListeners();
+      return;
+    }
+
     try {
-      await signInWithEmailAndPassword(auth, cleanEmail, password);
+      await signInWithEmailAndPassword(auth, cleanEmail, cleanPassword);
+      lastAuthError = null;
+      lastWriteError = null;
     } catch (err: any) {
       const code = String(err?.code || err?.message || '');
-      if (code.includes('user-not-found') || code.includes('invalid-credential')) {
+      if (
+        code.includes('user-not-found') ||
+        code.includes('invalid-credential') ||
+        code.includes('wrong-password')
+      ) {
         try {
-          await createUserWithEmailAndPassword(auth, cleanEmail, password);
-        } catch {
-          // Silently fall back to anonymous auth if Email/Password provider is disabled
+          await createUserWithEmailAndPassword(auth, cleanEmail, cleanPassword);
+          lastAuthError = null;
+          lastWriteError = null;
+        } catch (createErr: any) {
+          const createCode = String(createErr?.code || createErr?.message || '');
+          if (createCode.includes('email-already-in-use')) {
+            lastAuthError = `Firebase Auth (${cleanEmail}) already exists with a different password. Use the original password or update it in Firebase Authentication.`;
+          } else if (!createCode.includes('operation-not-allowed')) {
+            lastAuthError = `Firebase Auth error: ${createCode}`;
+          }
         }
+      } else if (!code.includes('operation-not-allowed')) {
+        lastAuthError = `Firebase Auth error: ${code}`;
       }
+    }
+
+    const newUid = auth.currentUser?.uid || null;
+    const nowNonAnon = Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+
+    // If session identity upgraded (e.g. from anon -> email user or switched accounts), re-subscribe cloud listeners cleanly
+    if (fullSyncStarted && (newUid !== prevUid || (prevWasAnon && nowNonAnon))) {
+      detachCloudListeners();
+      await attachAllCloudListeners();
+    } else {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
   async ensureAuthDirectoryLoaded(): Promise<void> {
     if (fullSyncStarted || authDirectoryLoaded) return;
     await ensureFirebaseAnonAuth();
     try {
-      const [agentSnap, tenantSnap, subAdminSnap, userSnap] = await Promise.all([
-        withTimeout(getDocs(collection(db, 'agents')), 4000),
-        withTimeout(getDocs(collection(db, 'tenants')), 4000),
-        withTimeout(getDocs(collection(db, 'sub_admins')), 4000),
-        withTimeout(getDocs(collection(db, 'users')), 4000)
+      const results = await Promise.allSettled([
+        withTimeout(getDocs(collection(db, 'agents')), 6000),
+        withTimeout(getDocs(collection(db, 'tenants')), 6000),
+        withTimeout(getDocs(collection(db, 'sub_admins')), 6000),
+        withTimeout(getDocs(collection(db, 'users')), 6000)
       ]);
-      if (agentSnap && !agentSnap.empty) {
-        cachedAgents = agentSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as Agent[];
+      const [agentRes, tenantRes, subAdminRes, userRes] = results;
+      if (agentRes.status === 'fulfilled' && agentRes.value && !agentRes.value.empty) {
+        cachedAgents = agentRes.value.docs.map((d) => ({ id: d.id, ...d.data() })) as Agent[];
       }
-      if (tenantSnap && !tenantSnap.empty) {
-        cachedTenants = tenantSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as Tenant[];
+      if (tenantRes.status === 'fulfilled' && tenantRes.value && !tenantRes.value.empty) {
+        cachedTenants = tenantRes.value.docs.map((d) => ({ id: d.id, ...d.data() })) as Tenant[];
       }
-      if (subAdminSnap && !subAdminSnap.empty) {
-        cachedSubAdmins = subAdminSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as SubAdmin[];
+      if (subAdminRes.status === 'fulfilled' && subAdminRes.value && !subAdminRes.value.empty) {
+        cachedSubAdmins = subAdminRes.value.docs.map((d) => ({ id: d.id, ...d.data() })) as SubAdmin[];
       }
-      if (userSnap && !userSnap.empty) {
-        cachedUsers = userSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as RegisteredUser[];
+      if (userRes.status === 'fulfilled' && userRes.value && !userRes.value.empty) {
+        cachedUsers = userRes.value.docs.map((d) => ({ id: d.id, ...d.data() })) as RegisteredUser[];
       }
-      authDirectoryLoaded = true;
+      if (results.some((r) => r.status === 'fulfilled')) {
+        authDirectoryLoaded = true;
+      }
     } catch (err) {
       console.warn('On-demand auth lookup note:', err);
     }
@@ -697,12 +804,12 @@ export const storageService = {
     try {
       await enableNetwork(db).catch(() => {});
       await ensureFirebaseAnonAuth();
-      const snap = await getDocs(collection(db, 'tenants'));
+      const snap = await withTimeout(getDocs(collection(db, 'tenants')), 7000);
       const fetchedTenants = snap.docs.map((d) => ({ id: d.id, ...d.data() })) as Tenant[];
       cachedTenants = fetchedTenants.filter((t) => t && t.id);
       writeLocal(STORAGE_KEYS.TENANTS, cachedTenants);
 
-      const propSnap = await getDocs(collection(db, 'properties'));
+      const propSnap = await withTimeout(getDocs(collection(db, 'properties')), 7000);
       if (!propSnap.empty) {
         const fetchedProps = propSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as Property[];
         const { normalized } = normalizePropertiesList(fetchedProps.filter((p) => p && p.id));
@@ -710,19 +817,19 @@ export const storageService = {
         writeLocal(STORAGE_KEYS.PROPERTIES, cachedProperties);
       }
 
-      const agentSnap = await getDocs(collection(db, 'agents'));
+      const agentSnap = await withTimeout(getDocs(collection(db, 'agents')), 7000);
       if (!agentSnap.empty) {
         cachedAgents = agentSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as Agent[];
         writeLocal(STORAGE_KEYS.AGENTS, cachedAgents);
       }
 
-      const landlordSnap = await getDocs(collection(db, 'landlords'));
+      const landlordSnap = await withTimeout(getDocs(collection(db, 'landlords')), 7000);
       if (!landlordSnap.empty) {
         cachedLandlords = landlordSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as Landlord[];
         writeLocal(STORAGE_KEYS.LANDLORDS, cachedLandlords);
       }
 
-      const subAdminSnap = await getDocs(collection(db, 'sub_admins'));
+      const subAdminSnap = await withTimeout(getDocs(collection(db, 'sub_admins')), 7000);
       if (!subAdminSnap.empty) {
         cachedSubAdmins = subAdminSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as SubAdmin[];
         writeLocal(STORAGE_KEYS.SUB_ADMINS, cachedSubAdmins);
@@ -731,27 +838,26 @@ export const storageService = {
       this.syncAllPropertyUnitsWithActiveTenants();
       localStorage.removeItem('vinneem_quota_exceeded');
       lastSyncTime = Date.now();
-      lastSyncError = null;
+      listenerErrors.clear();
+      lastWriteError = null;
+      recomputeSyncError();
       isSyncing = false;
       notifyListeners();
       return { success: true, count: cachedTenants.length };
     } catch (err: any) {
-      const isQuota =
-        err?.code === 'resource-exhausted' ||
-        (err?.message && (err.message.includes('Quota') || err.message.includes('resource-exhausted')));
-
-      if (isQuota) {
+      const parsed = formatFirestoreError(err);
+      if (parsed.isQuota) {
         localStorage.setItem('vinneem_quota_exceeded', 'true');
         disableNetwork(db).catch(() => {});
-        lastSyncError = 'Quota quotidien Firebase atteint : mode local actif (sauvegarde hors-ligne active).';
+        lastWriteError = 'Quota quotidien Firebase atteint : mode local actif (sauvegarde hors-ligne active).';
       } else {
-        const isPerm = err?.code === 'permission-denied' || err?.message?.includes('Missing or insufficient permissions');
         console.warn('Manual Cloud Sync note:', err?.message || err);
-        lastSyncError = (isPerm && lastAuthError) ? lastAuthError : (err?.message || String(err));
+        lastWriteError = parsed.message;
       }
+      recomputeSyncError();
       isSyncing = false;
       notifyListeners();
-      return { success: false, count: cachedTenants.length, error: lastSyncError };
+      return { success: false, count: cachedTenants.length, error: lastSyncError || parsed.message };
     }
   },
 
@@ -781,7 +887,7 @@ export const storageService = {
     notifyListeners();
 
     try {
-      await withTimeout(setDoc(doc(db, 'audit_logs', fullLog.id), cleanForFirestore(fullLog)), 2000);
+      await withTimeout(setDoc(doc(db, 'audit_logs', fullLog.id), cleanForFirestore(fullLog)), 6000);
     } catch (err) {
       console.warn('Firestore logActivity note:', err);
     }
@@ -939,9 +1045,16 @@ export const storageService = {
     notifyListeners();
 
     try {
-      await withTimeout(setDoc(doc(db, 'agents', secureAgent.id), cleanForFirestore(secureAgent)), 2000);
-    } catch (err) {
-      console.warn('Firestore saveAgent note:', err);
+      await withTimeout(setDoc(doc(db, 'agents', secureAgent.id), cleanForFirestore(secureAgent)), 6000);
+      lastSyncTime = Date.now();
+      lastWriteError = null;
+    } catch (err: any) {
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore saveAgent note:', parsed.message);
+      lastWriteError = parsed.message;
+    } finally {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
   async deleteAgent(id: string): Promise<void> {
@@ -952,10 +1065,17 @@ export const storageService = {
     notifyListeners();
 
     try {
-      await withTimeout(deleteDoc(doc(db, 'agents', id)), 2000);
-      await withTimeout(deleteDoc(doc(db, 'users', `user-${id}`)), 2000);
-    } catch (err) {
-      console.warn('Firestore deleteAgent note:', err);
+      await withTimeout(deleteDoc(doc(db, 'agents', id)), 6000);
+      await withTimeout(deleteDoc(doc(db, 'users', `user-${id}`)), 6000);
+      lastSyncTime = Date.now();
+      lastWriteError = null;
+    } catch (err: any) {
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore deleteAgent note:', parsed.message);
+      lastWriteError = parsed.message;
+    } finally {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
 
@@ -981,9 +1101,16 @@ export const storageService = {
     notifyListeners();
 
     try {
-      await withTimeout(setDoc(doc(db, 'sub_admins', secureSubAdmin.id), cleanForFirestore(secureSubAdmin)), 4000);
-    } catch (err) {
-      console.warn('Firestore saveSubAdmin note:', err);
+      await withTimeout(setDoc(doc(db, 'sub_admins', secureSubAdmin.id), cleanForFirestore(secureSubAdmin)), 6000);
+      lastSyncTime = Date.now();
+      lastWriteError = null;
+    } catch (err: any) {
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore saveSubAdmin note:', parsed.message);
+      lastWriteError = parsed.message;
+    } finally {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
   async deleteSubAdmin(id: string): Promise<void> {
@@ -992,9 +1119,16 @@ export const storageService = {
     notifyListeners();
 
     try {
-      await withTimeout(deleteDoc(doc(db, 'sub_admins', id)), 4000);
-    } catch (err) {
-      console.warn('Firestore deleteSubAdmin note:', err);
+      await withTimeout(deleteDoc(doc(db, 'sub_admins', id)), 6000);
+      lastSyncTime = Date.now();
+      lastWriteError = null;
+    } catch (err: any) {
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore deleteSubAdmin note:', parsed.message);
+      lastWriteError = parsed.message;
+    } finally {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
 
@@ -1085,15 +1219,16 @@ export const storageService = {
     notifyListeners();
 
     try {
-      await withTimeout(setDoc(doc(db, 'tenants', secureTenant.id), cleanForFirestore(secureTenant)), 4000);
-      await withTimeout(setDoc(doc(db, 'users', tenantUser.id), cleanForFirestore(tenantUser)), 4000);
+      await withTimeout(setDoc(doc(db, 'tenants', secureTenant.id), cleanForFirestore(secureTenant)), 6000);
+      await withTimeout(setDoc(doc(db, 'users', tenantUser.id), cleanForFirestore(tenantUser)), 6000);
       lastSyncTime = Date.now();
-      lastSyncError = null;
+      lastWriteError = null;
     } catch (err: any) {
-      const isQuota = err?.code === 'resource-exhausted' || (err?.message && err.message.includes('Quota'));
-      console.warn('Firestore saveTenant sync note:', err?.message || err);
-      lastSyncError = isQuota ? 'Quota Firebase atteint : Sauvegardé localement' : (err?.message || 'Sauvegardé localement');
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore saveTenant sync note:', parsed.message);
+      lastWriteError = parsed.isQuota ? 'Quota Firebase atteint : Sauvegardé localement' : parsed.message;
     } finally {
+      recomputeSyncError();
       isSyncing = false;
       notifyListeners();
     }
@@ -1182,21 +1317,22 @@ export const storageService = {
 
     // Delete in Firestore
     try {
-      await withTimeout(deleteDoc(doc(db, 'tenants', cleanId)), 4000);
+      await withTimeout(deleteDoc(doc(db, 'tenants', cleanId)), 6000);
       if (tenantToDelete && tenantToDelete.id !== cleanId) {
-        await withTimeout(deleteDoc(doc(db, 'tenants', tenantToDelete.id)), 4000);
+        await withTimeout(deleteDoc(doc(db, 'tenants', tenantToDelete.id)), 6000);
       }
       if (tenantToDelete) {
-        await withTimeout(deleteDoc(doc(db, 'users', `user-${tenantToDelete.id}`)), 4000);
+        await withTimeout(deleteDoc(doc(db, 'users', `user-${tenantToDelete.id}`)), 6000);
       }
-      await withTimeout(deleteDoc(doc(db, 'users', `user-${cleanId}`)), 4000);
+      await withTimeout(deleteDoc(doc(db, 'users', `user-${cleanId}`)), 6000);
       lastSyncTime = Date.now();
-      lastSyncError = null;
+      lastWriteError = null;
     } catch (err: any) {
-      const isQuota = err?.code === 'resource-exhausted' || (err?.message && err.message.includes('Quota'));
-      console.warn('Firestore deleteTenant note:', err?.message || err);
-      lastSyncError = isQuota ? 'Quota Firebase atteint : Supprimé localement' : (err?.message || 'Supprimé localement');
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore deleteTenant note:', parsed.message);
+      lastWriteError = parsed.isQuota ? 'Quota Firebase atteint : Supprimé localement' : parsed.message;
     } finally {
+      recomputeSyncError();
       isSyncing = false;
       notifyListeners();
     }
@@ -1243,7 +1379,7 @@ export const storageService = {
       if (affectedTenants.length > 0) {
         writeLocal(STORAGE_KEYS.TENANTS, cachedTenants);
         affectedTenants.forEach((ut) => {
-          withTimeout(setDoc(doc(db, 'tenants', ut.id), cleanForFirestore(ut)), 2000).catch(() => {});
+          withTimeout(setDoc(doc(db, 'tenants', ut.id), cleanForFirestore(ut)), 6000).catch(() => {});
         });
       }
     }
@@ -1256,11 +1392,16 @@ export const storageService = {
 
     try {
       const targetDoc = cachedProperties.find((p) => p.id === prop.id) || savedProp;
-      await withTimeout(setDoc(doc(db, 'properties', targetDoc.id), cleanForFirestore(targetDoc)), 2000);
+      await withTimeout(setDoc(doc(db, 'properties', targetDoc.id), cleanForFirestore(targetDoc)), 6000);
+      lastSyncTime = Date.now();
+      lastWriteError = null;
     } catch (err: any) {
-      if (err?.code !== 'resource-exhausted') {
-        console.warn('Firestore saveProperty note:', err);
-      }
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore saveProperty note:', parsed.message);
+      lastWriteError = parsed.message;
+    } finally {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
   async deleteProperty(id: string): Promise<void> {
@@ -1274,7 +1415,7 @@ export const storageService = {
       nextPropCounter = 1;
       writeLocal(STORAGE_KEYS.COUNTER, 1);
       try {
-        await withTimeout(setDoc(doc(db, 'metadata', 'propertyCounter'), { value: 1 }), 2000);
+        await withTimeout(setDoc(doc(db, 'metadata', 'propertyCounter'), { value: 1 }), 6000);
       } catch (err) {}
     }
 
@@ -1282,9 +1423,16 @@ export const storageService = {
     notifyListeners();
 
     try {
-      await withTimeout(deleteDoc(doc(db, 'properties', id)), 2000);
+      await withTimeout(deleteDoc(doc(db, 'properties', id)), 6000);
+      lastSyncTime = Date.now();
+      lastWriteError = null;
     } catch (err: any) {
-      console.warn('Firestore deleteProperty note:', err?.message || err);
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore deleteProperty note:', parsed.message);
+      lastWriteError = parsed.message;
+    } finally {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
 
@@ -1340,8 +1488,10 @@ export const storageService = {
     notifyListeners();
 
     try {
-      await setDoc(doc(db, 'payments', pay.id), cleanForFirestore(pay));
-      
+      await withTimeout(setDoc(doc(db, 'payments', pay.id), cleanForFirestore(pay)), 7000);
+      lastSyncTime = Date.now();
+      lastWriteError = null;
+
       this.logActivity({
         actionType: 'payment_received',
         title: `Paiement Loyer Encaissé : ${(pay.amount || 0).toLocaleString()} CFA`,
@@ -1356,8 +1506,13 @@ export const storageService = {
         reference: pay.escrowReference,
         badge: pay.escrowReference
       });
-    } catch (err) {
-      console.warn('Firestore savePayment note:', err);
+    } catch (err: any) {
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore savePayment note:', parsed.message);
+      lastWriteError = parsed.message;
+    } finally {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
   async deletePayment(idOrRef: string): Promise<void> {
@@ -1377,12 +1532,19 @@ export const storageService = {
 
     try {
       if (target) {
-        await deleteDoc(doc(db, 'payments', target.id));
+        await withTimeout(deleteDoc(doc(db, 'payments', target.id)), 7000);
       } else {
-        await deleteDoc(doc(db, 'payments', cleanId));
+        await withTimeout(deleteDoc(doc(db, 'payments', cleanId)), 7000);
       }
-    } catch (err) {
-      // ignore
+      lastSyncTime = Date.now();
+      lastWriteError = null;
+    } catch (err: any) {
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore deletePayment note:', parsed.message);
+      lastWriteError = parsed.message;
+    } finally {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
 
@@ -1491,9 +1653,16 @@ export const storageService = {
     notifyListeners();
 
     try {
-      await setDoc(doc(db, 'tickets', ticket.id), cleanForFirestore(ticket));
-    } catch (err) {
-      console.warn('Firestore saveTicket note:', err);
+      await withTimeout(setDoc(doc(db, 'tickets', ticket.id), cleanForFirestore(ticket)), 6000);
+      lastSyncTime = Date.now();
+      lastWriteError = null;
+    } catch (err: any) {
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore saveTicket note:', parsed.message);
+      lastWriteError = parsed.message;
+    } finally {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
 
@@ -1508,9 +1677,16 @@ export const storageService = {
     notifyListeners();
 
     try {
-      await setDoc(doc(db, 'inquiries', inquiry.id), cleanForFirestore(inquiry));
-    } catch (err) {
-      console.warn('Firestore saveInquiry note:', err);
+      await withTimeout(setDoc(doc(db, 'inquiries', inquiry.id), cleanForFirestore(inquiry)), 6000);
+      lastSyncTime = Date.now();
+      lastWriteError = null;
+    } catch (err: any) {
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore saveInquiry note:', parsed.message);
+      lastWriteError = parsed.message;
+    } finally {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
   async deleteInquiry(id: string): Promise<void> {
@@ -1519,9 +1695,16 @@ export const storageService = {
     notifyListeners();
 
     try {
-      await deleteDoc(doc(db, 'inquiries', id));
-    } catch (err) {
-      console.warn('Firestore deleteInquiry note:', err);
+      await withTimeout(deleteDoc(doc(db, 'inquiries', id)), 6000);
+      lastSyncTime = Date.now();
+      lastWriteError = null;
+    } catch (err: any) {
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore deleteInquiry note:', parsed.message);
+      lastWriteError = parsed.message;
+    } finally {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
 
@@ -1541,9 +1724,16 @@ export const storageService = {
     notifyListeners();
 
     try {
-      await withTimeout(setDoc(doc(db, 'users', secureUser.id), cleanForFirestore(secureUser)), 2000);
-    } catch (err) {
-      console.warn('Firestore saveUser note:', err);
+      await withTimeout(setDoc(doc(db, 'users', secureUser.id), cleanForFirestore(secureUser)), 6000);
+      lastSyncTime = Date.now();
+      lastWriteError = null;
+    } catch (err: any) {
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore saveUser note:', parsed.message);
+      lastWriteError = parsed.message;
+    } finally {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
   findUserByEmail(email: string): RegisteredUser | undefined {
@@ -1562,9 +1752,16 @@ export const storageService = {
     notifyListeners();
 
     try {
-      await withTimeout(setDoc(doc(db, 'landlords', landlord.id), cleanForFirestore(landlord)), 2000);
-    } catch (err) {
-      console.warn('Firestore saveLandlord note:', err);
+      await withTimeout(setDoc(doc(db, 'landlords', landlord.id), cleanForFirestore(landlord)), 6000);
+      lastSyncTime = Date.now();
+      lastWriteError = null;
+    } catch (err: any) {
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore saveLandlord note:', parsed.message);
+      lastWriteError = parsed.message;
+    } finally {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
   async deleteLandlord(id: string): Promise<void> {
@@ -1573,9 +1770,16 @@ export const storageService = {
     notifyListeners();
 
     try {
-      await withTimeout(deleteDoc(doc(db, 'landlords', id)), 2000);
-    } catch (err) {
-      console.warn('Firestore deleteLandlord note:', err);
+      await withTimeout(deleteDoc(doc(db, 'landlords', id)), 6000);
+      lastSyncTime = Date.now();
+      lastWriteError = null;
+    } catch (err: any) {
+      const parsed = formatFirestoreError(err);
+      console.warn('Firestore deleteLandlord note:', parsed.message);
+      lastWriteError = parsed.message;
+    } finally {
+      recomputeSyncError();
+      notifyListeners();
     }
   },
 
@@ -1595,6 +1799,14 @@ export const storageService = {
       localStorage.removeItem(STORAGE_KEYS.SESSION);
       detachCloudListeners();
       authDirectoryLoaded = false;
+      lastWriteError = null;
+      lastAuthError = null;
+      recomputeSyncError();
+
+      // Clear Firebase Auth user on sign-out so shared devices never inherit prior non-anonymous privileges
+      signOut(auth)
+        .then(() => ensureFirebaseAnonAuth())
+        .catch(() => {});
 
       // Clear cached confidential data from memory/localStorage on sign-out when online
       if (localStorage.getItem('vinneem_quota_exceeded') !== 'true') {

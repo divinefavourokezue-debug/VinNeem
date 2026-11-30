@@ -61,6 +61,7 @@ export const AdminGatewayModal: React.FC<AdminGatewayModalProps> = ({
       }
       if (adminAuth.ok) {
         clearLoginFailures('admin-gateway');
+        await storageService.upgradeFirebaseEmailSession(adminAuth.email || clean, cleanPass).catch(() => {});
         const adminSession: CurrentUserSession = {
           role: 'admin',
           id: 'master-admin',
@@ -90,6 +91,7 @@ export const AdminGatewayModal: React.FC<AdminGatewayModalProps> = ({
         const isValid = await verifyPassword(cleanPass, matchedSubAdmin.tempPassword);
         if (isValid) {
           clearLoginFailures('admin-gateway');
+          await storageService.upgradeFirebaseEmailSession(matchedSubAdmin.email, cleanPass).catch(() => {});
           const subAdminSession: CurrentUserSession = {
             role: 'admin',
             id: matchedSubAdmin.id,

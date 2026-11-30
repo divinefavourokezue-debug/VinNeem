@@ -35,8 +35,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [tenantPassword, setTenantPassword] = useState('');
   const [showTenantPass, setShowTenantPass] = useState(false);
 
-  // Error Feedback
+  // Error & Submit Feedback
   const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   if (!isOpen) return null;
 
@@ -66,56 +67,62 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
-    await storageService.ensureAuthDirectoryLoaded();
-    const agents = storageService.getAgents();
-    const matched = agents.find((a) => a.accessCode.toUpperCase() === cleanCode);
+    setIsSubmitting(true);
+    try {
+      await storageService.ensureAuthDirectoryLoaded();
+      const agents = storageService.getAgents();
+      const matched = agents.find((a) => a.accessCode.toUpperCase() === cleanCode);
 
-    if (!matched) {
-      const fail = recordLoginFailure('auth-modal-agent');
-      setError(
-        fail.blocked
-          ? (lang === 'fr' ? `Trop de tentatives. Réessayez dans ${fail.remainingSeconds}s.` : `Too many attempts. Wait ${fail.remainingSeconds}s.`)
-          : (lang === 'fr'
-              ? `Le code agent "${cleanCode}" n'est pas reconnu. Veuillez utiliser un code délivré par l'Admin.`
-              : `Agent code "${cleanCode}" not recognized. Please use an official code provisioned by VinNeem Admin.`)
-      );
-      return;
+      if (!matched) {
+        const fail = recordLoginFailure('auth-modal-agent');
+        setError(
+          fail.blocked
+            ? (lang === 'fr' ? `Trop de tentatives. Réessayez dans ${fail.remainingSeconds}s.` : `Too many attempts. Wait ${fail.remainingSeconds}s.`)
+            : (lang === 'fr'
+                ? `Le code agent "${cleanCode}" n'est pas reconnu. Veuillez utiliser un code délivré par l'Admin.`
+                : `Agent code "${cleanCode}" not recognized. Please use an official code provisioned by VinNeem Admin.`)
+        );
+        return;
+      }
+
+      if (matched.status === 'suspended') {
+        setError(
+          lang === 'fr'
+            ? 'Ce compte agent a été suspendu par l’administrateur VinNeem.'
+            : 'This agent account has been suspended by VinNeem Administrator.'
+        );
+        return;
+      }
+
+      const isMatch = await verifyPassword(cleanPassword, matched.tempPassword);
+      if (!isMatch) {
+        const fail = recordLoginFailure('auth-modal-agent');
+        setError(
+          fail.blocked
+            ? (lang === 'fr' ? `Trop de tentatives. Réessayez dans ${fail.remainingSeconds}s.` : `Too many attempts. Wait ${fail.remainingSeconds}s.`)
+            : (lang === 'fr'
+                ? 'Mot de passe agent incorrect. Veuillez vérifier les identifiants fournis.'
+                : 'Incorrect agent password. Please check your credentials.')
+        );
+        return;
+      }
+
+      clearLoginFailures('auth-modal-agent');
+      await storageService.upgradeFirebaseEmailSession(matched.email, cleanPassword).catch(() => {});
+      const session: CurrentUserSession = {
+        role: 'agent',
+        id: matched.id,
+        name: matched.name,
+        email: matched.email,
+        code: matched.accessCode,
+        agentDetails: matched
+      };
+
+      onSuccess(session);
+      onClose();
+    } finally {
+      setIsSubmitting(false);
     }
-
-    if (matched.status === 'suspended') {
-      setError(
-        lang === 'fr'
-          ? 'Ce compte agent a été suspendu par l’administrateur VinNeem.'
-          : 'This agent account has been suspended by VinNeem Administrator.'
-      );
-      return;
-    }
-
-    const isMatch = await verifyPassword(cleanPassword, matched.tempPassword);
-    if (!isMatch) {
-      const fail = recordLoginFailure('auth-modal-agent');
-      setError(
-        fail.blocked
-          ? (lang === 'fr' ? `Trop de tentatives. Réessayez dans ${fail.remainingSeconds}s.` : `Too many attempts. Wait ${fail.remainingSeconds}s.`)
-          : (lang === 'fr'
-              ? 'Mot de passe agent incorrect. Veuillez vérifier les identifiants fournis.'
-              : 'Incorrect agent password. Please check your credentials.')
-      );
-      return;
-    }
-
-    clearLoginFailures('auth-modal-agent');
-    const session: CurrentUserSession = {
-      role: 'agent',
-      id: matched.id,
-      name: matched.name,
-      email: matched.email,
-      code: matched.accessCode,
-      agentDetails: matched
-    };
-
-    onSuccess(session);
-    onClose();
   };
 
   const handleTenantSubmit = async (e: React.FormEvent) => {
@@ -144,58 +151,64 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
-    await storageService.ensureAuthDirectoryLoaded();
-    const tenants = storageService.getTenants();
-    const matched = tenants.find(
-      (t) => t.tenantCode.toUpperCase() === cleanCode || t.email.toLowerCase() === cleanCode.toLowerCase()
-    );
-
-    if (!matched) {
-      const fail = recordLoginFailure('auth-modal-tenant');
-      setError(
-        fail.blocked
-          ? (lang === 'fr' ? `Trop de tentatives. Réessayez dans ${fail.remainingSeconds}s.` : `Too many attempts. Wait ${fail.remainingSeconds}s.`)
-          : (lang === 'fr'
-              ? `Le code locataire "${cleanCode}" n'est pas enregistré. Rapprochez-vous de votre agent.`
-              : `Resident code "${cleanCode}" not found. Please contact your managing agent.`)
+    setIsSubmitting(true);
+    try {
+      await storageService.ensureAuthDirectoryLoaded();
+      const tenants = storageService.getTenants();
+      const matched = tenants.find(
+        (t) => t.tenantCode.toUpperCase() === cleanCode || t.email.toLowerCase() === cleanCode.toLowerCase()
       );
-      return;
+
+      if (!matched) {
+        const fail = recordLoginFailure('auth-modal-tenant');
+        setError(
+          fail.blocked
+            ? (lang === 'fr' ? `Trop de tentatives. Réessayez dans ${fail.remainingSeconds}s.` : `Too many attempts. Wait ${fail.remainingSeconds}s.`)
+            : (lang === 'fr'
+                ? `Le code locataire "${cleanCode}" n'est pas enregistré. Rapprochez-vous de votre agent.`
+                : `Resident code "${cleanCode}" not found. Please contact your managing agent.`)
+        );
+        return;
+      }
+
+      if (matched.status === 'suspended') {
+        setError(
+          lang === 'fr'
+            ? 'Ce compte locataire est suspendu.'
+            : 'This resident account is suspended.'
+        );
+        return;
+      }
+
+      const isMatch = await verifyPassword(cleanPassword, matched.tempPassword);
+      if (!isMatch) {
+        const fail = recordLoginFailure('auth-modal-tenant');
+        setError(
+          fail.blocked
+            ? (lang === 'fr' ? `Trop de tentatives. Réessayez dans ${fail.remainingSeconds}s.` : `Too many attempts. Wait ${fail.remainingSeconds}s.`)
+            : (lang === 'fr'
+                ? 'Mot de passe résident incorrect. Veuillez vérifier vos identifiants.'
+                : 'Incorrect resident password. Please verify your credentials.')
+        );
+        return;
+      }
+
+      clearLoginFailures('auth-modal-tenant');
+      await storageService.upgradeFirebaseEmailSession(matched.email, cleanPassword).catch(() => {});
+      const session: CurrentUserSession = {
+        role: 'tenant',
+        id: matched.id,
+        name: matched.name,
+        email: matched.email,
+        code: matched.tenantCode,
+        tenantDetails: matched
+      };
+
+      onSuccess(session);
+      onClose();
+    } finally {
+      setIsSubmitting(false);
     }
-
-    if (matched.status === 'suspended') {
-      setError(
-        lang === 'fr'
-          ? 'Ce compte locataire est suspendu.'
-          : 'This resident account is suspended.'
-      );
-      return;
-    }
-
-    const isMatch = await verifyPassword(cleanPassword, matched.tempPassword);
-    if (!isMatch) {
-      const fail = recordLoginFailure('auth-modal-tenant');
-      setError(
-        fail.blocked
-          ? (lang === 'fr' ? `Trop de tentatives. Réessayez dans ${fail.remainingSeconds}s.` : `Too many attempts. Wait ${fail.remainingSeconds}s.`)
-          : (lang === 'fr'
-              ? 'Mot de passe résident incorrect. Veuillez vérifier vos identifiants.'
-              : 'Incorrect resident password. Please verify your credentials.')
-      );
-      return;
-    }
-
-    clearLoginFailures('auth-modal-tenant');
-    const session: CurrentUserSession = {
-      role: 'tenant',
-      id: matched.id,
-      name: matched.name,
-      email: matched.email,
-      code: matched.tenantCode,
-      tenantDetails: matched
-    };
-
-    onSuccess(session);
-    onClose();
   };
 
   return (
@@ -296,10 +309,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               <div className="pt-2">
                 <button
                   type="submit"
-                  className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  disabled={isSubmitting}
+                  className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-bold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <ShieldCheck className="w-4 h-4" />
-                  <span>{t('signInBtn')}</span>
+                  <span>{isSubmitting ? (lang === 'fr' ? 'Vérification...' : 'Verifying...') : t('signInBtn')}</span>
                 </button>
               </div>
             </form>
@@ -357,10 +371,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               <div className="pt-2">
                 <button
                   type="submit"
-                  className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold rounded-xl shadow-md transition-all flex items-center justify-center gap-2"
+                  disabled={isSubmitting}
+                  className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-bold rounded-xl shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <ShieldCheck className="w-4 h-4" />
-                  <span>{t('signInBtn')}</span>
+                  <span>{isSubmitting ? (lang === 'fr' ? 'Vérification...' : 'Verifying...') : t('signInBtn')}</span>
                 </button>
               </div>
             </form>

@@ -75,7 +75,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onOpenPrivacy }
       }
       if (adminAuth.ok) {
         clearLoginFailures('login-page');
-        storageService.upgradeFirebaseEmailSession(adminAuth.email || cleanEmail, cleanPassword).catch(() => {});
+        await storageService.upgradeFirebaseEmailSession(adminAuth.email || cleanEmail, cleanPassword).catch(() => {});
         onSuccess({
           role: 'admin',
           id: 'master-admin',
@@ -105,7 +105,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onOpenPrivacy }
         const isValidSubAdmin = await verifyPassword(cleanPassword, matchedSubAdmin.tempPassword);
         if (isValidSubAdmin) {
           clearLoginFailures('login-page');
-          storageService.upgradeFirebaseEmailSession(matchedSubAdmin.email, cleanPassword).catch(() => {});
+          await storageService.upgradeFirebaseEmailSession(matchedSubAdmin.email, cleanPassword).catch(() => {});
           onSuccess({
             role: 'admin',
             id: matchedSubAdmin.id,
@@ -153,7 +153,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onOpenPrivacy }
 
       if (isValidAgent) {
         clearLoginFailures('login-page');
-        storageService.upgradeFirebaseEmailSession(matchedAgent.email, cleanPassword).catch(() => {});
+        await storageService.upgradeFirebaseEmailSession(matchedAgent.email, cleanPassword).catch(() => {});
         onSuccess({
           role: 'agent',
           id: matchedAgent.id,
@@ -207,7 +207,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onOpenPrivacy }
 
       if (isValidTenant) {
         clearLoginFailures('login-page');
-        storageService.upgradeFirebaseEmailSession(matchedTenant.email, cleanPassword).catch(() => {});
+        await storageService.upgradeFirebaseEmailSession(matchedTenant.email, cleanPassword).catch(() => {});
         onSuccess({
           role: 'tenant',
           id: matchedTenant.id,
@@ -248,7 +248,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onSuccess, onOpenPrivacy }
         }
 
         clearLoginFailures('login-page');
-        storageService.upgradeFirebaseEmailSession(registeredUser.email, cleanPassword).catch(() => {});
+        await storageService.upgradeFirebaseEmailSession(registeredUser.email, cleanPassword).catch(() => {});
         onSuccess({
           role: registeredUser.role,
           id: actualId,
